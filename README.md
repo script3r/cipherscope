@@ -59,14 +59,19 @@ cipherscope [OPTIONS]
 
 ### Options
 
-- `-r, --roots <PATHS>`: One or more root directories to scan (default: `.`).
-- `-e, --exclude <GLOBS>`: Glob patterns to exclude from the scan (e.g., `vendor/**`).
+- `-r, --roots <PATHS>`: One or more directories or source files to scan (default: `.`).
+- `-e, --exclude <GLOBS>`: Globs relative to each directory root. `vendor/**` excludes files under that root's `vendor` directory. Use `**/vendor/**` to exclude files under `vendor` at any depth.
 - `-p, --patterns <PATH>`: Path to a custom `patterns.toml` file (default: patterns embedded in the binary).
 - `-o, --output <PATH>`: Output file path for JSONL results (default: stdout).
 - `--threads <NUM>`: Maximum number of parallel threads to use.
 - `-v, --progress`: Enable progress bars for discovery and scanning.
 - `--gitignore[=<BOOL>]`: Respect `.gitignore` files (default: true; use `--gitignore=false` to disable).
 - `--max-file-mb <MB>`: Skip files larger than this size in megabytes (default: 1).
+
+An explicitly listed source file bypasses directory ignore rules and exclusion
+globs. Overlapping roots scan each canonical source path once. Findings use the
+path first discovered by the parallel walk. Separate hard-link paths are scanned
+individually.
 
 ### Examples
 
