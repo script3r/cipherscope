@@ -1,3 +1,5 @@
+#[cfg(feature = "lang-c")]
+use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
 use tempfile::TempDir;
 
@@ -62,6 +64,112 @@ fn invalid_exclusion_preserves_output() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(fs::read_to_string(path).unwrap(), "previous inventory");
+}
+
+#[cfg(feature = "lang-c")]
+fn scan_paths(command: &mut Command) -> Vec<PathBuf> {
+    let output = command.args(["--threads", "2"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut paths: Vec<_> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let finding: serde_json::Value = serde_json::from_str(line).unwrap();
+            PathBuf::from(finding["path"].as_str().unwrap())
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[cfg(feature = "lang-c")]
+fn write_c_source(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, "#include <openssl/evp.h>\n").unwrap();
+}
+
+#[cfg(feature = "lang-c")]
+#[test]
+fn exclusions_are_relative_to_each_root() {
+    let dir = TempDir::new().unwrap();
+    let absolute = dir.path().join("absolute");
+    let relative = dir.path().join("relative");
+    for root in [&absolute, &relative] {
+        for source in [
+            "vendor/excluded.c",
+            "src/vendor/included.c",
+            "generated/excluded.c",
+            "src/generated/included.c",
+            "src/cache/excluded.c",
+        ] {
+            write_c_source(&root.join(source));
+        }
+    }
+
+    let actual = scan_paths(
+        scanner()
+            .current_dir(dir.path())
+            .arg("--roots")
+            .arg(&absolute)
+            .args(["--roots", "relative"])
+            .args([
+                "--exclude",
+                "vendor/**",
+                "--exclude",
+                "/generated/**",
+                "--exclude",
+                "**/cache/**",
+            ]),
+    );
+
+    let mut expected = [
+        absolute.join("src/vendor/included.c"),
+        absolute.join("src/generated/included.c"),
+        "relative/src/vendor/included.c".into(),
+        "relative/src/generated/included.c".into(),
+    ];
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[cfg(feature = "lang-c")]
+#[test]
+fn overlapping_roots_scan_each_file_once_and_keep_explicit_ignored_files() {
+    let dir = TempDir::new().unwrap();
+    let project = dir.path().join("project");
+    let source = project.join("src/source.c");
+    let ignored = project.join("src/ignored.c");
+    write_c_source(&source);
+    write_c_source(&ignored);
+    fs::write(project.join(".ignore"), "ignored.c\n").unwrap();
+
+    let actual = scan_paths(
+        scanner()
+            .current_dir(dir.path())
+            .args(["--roots", "project"])
+            .arg("--roots")
+            .arg(&project)
+            .arg("--roots")
+            .arg(project.join("src"))
+            .arg("--roots")
+            .arg(&source)
+            .arg("--roots")
+            .arg(&ignored),
+    );
+
+    assert_eq!(actual.len(), 2, "{actual:?}");
+    assert!(actual.contains(&ignored), "{actual:?}");
+    assert!(
+        actual.contains(&source)
+            || actual
+                .iter()
+                .any(|path| path == Path::new("project/src/source.c")),
+        "{actual:?}"
+    );
 }
 
 #[test]

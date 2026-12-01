@@ -498,16 +498,15 @@ pub fn generate_fixture(base_path: &Path, config: &FixtureConfig) -> std::io::Re
     .into_iter()
     .collect();
 
+    let density = u128::from(config.crypto_density.min(100));
+    let crypto_file_count = (config.file_count as u128 * density).div_ceil(100) as usize;
     for i in 0..config.file_count {
         let lang = langs[i % langs.len()];
         let ext = extensions.get(lang).unwrap_or(&"txt");
         let file_name = format!("file_{:06}.{}", i, ext);
         let file_path = fixture_path.join(&file_name);
 
-        // Determine if this file should have crypto patterns
-        let has_crypto = (i as u8 * 100 / config.file_count as u8) < config.crypto_density;
-
-        let content = if has_crypto {
+        let content = if i < crypto_file_count {
             match lang {
                 "python" => CodeTemplates::python_crypto(config.file_size),
                 "c" => CodeTemplates::c_openssl(config.file_size),
@@ -632,20 +631,26 @@ mod tests {
     #[test]
     fn test_fixture_generation() {
         let temp_dir = TempDir::new().unwrap();
-        let config = FixtureConfig {
-            file_count: 5,
-            file_size: 1024,
-            crypto_density: 100,
-            languages: vec!["python".to_string()],
-        };
+        for (file_count, crypto_density, expected_crypto_count) in [(5, 100, 5), (256, 37, 95)] {
+            let config = FixtureConfig {
+                file_count,
+                file_size: 1024,
+                crypto_density,
+                languages: vec!["python".to_string()],
+            };
 
-        let path = generate_fixture(temp_dir.path(), &config).unwrap();
-        assert!(path.exists());
+            let path = generate_fixture(temp_dir.path(), &config).unwrap();
+            let files: Vec<_> = std::fs::read_dir(&path).unwrap().collect();
+            assert_eq!(files.len(), file_count);
+            let crypto_count = files
+                .into_iter()
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .filter(|source| source.starts_with("from cryptography."))
+                .count();
+            assert_eq!(crypto_count, expected_crypto_count);
 
-        let files: Vec<_> = std::fs::read_dir(&path).unwrap().collect();
-        assert_eq!(files.len(), 5);
-
-        cleanup_fixture(&path).unwrap();
-        assert!(!path.exists());
+            cleanup_fixture(&path).unwrap();
+            assert!(!path.exists());
+        }
     }
 }
