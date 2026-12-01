@@ -1,15 +1,16 @@
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use ahash::AHashSet;
 use anyhow::{Context, Result, anyhow, bail};
 use cipherscope::{DEFAULT_PATTERNS, Finding, patterns, scan, scan_with_patterns};
 use clap::Parser;
 use crossbeam_channel as channel;
-use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
+use ignore::{DirEntry, WalkBuilder, WalkState};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use tempfile::NamedTempFile;
@@ -21,11 +22,11 @@ use tempfile::NamedTempFile;
     about = "Fast crypto inventory via static analysis"
 )]
 struct Cli {
-    /// Root directory to scan
+    /// Root directory or source file to scan
     #[arg(short, long, default_value = ".")]
     roots: Vec<PathBuf>,
 
-    /// Exclude paths matching the given glob pattern
+    /// Exclude paths using a glob relative to each directory root
     #[arg(short, long)]
     exclude: Vec<String>,
 
@@ -140,31 +141,42 @@ fn main() -> Result<()> {
     // Bounded queues apply backpressure when discovery or scanning outruns its consumer.
     let queue_capacity = cli.threads.saturating_mul(4).max(1);
     let (tx, rx) = channel::bounded::<Finding>(queue_capacity);
-    // Streaming architecture: WalkBuilder sends files to channel, rayon workers process immediately
-    // This eliminates the mutex contention and synchronous barrier of collect-then-process
     let (file_tx, file_rx) = channel::bounded::<PathBuf>(queue_capacity);
-    let patterns_for_discovery = patterns.clone();
-    let file_count_discovery = file_count.clone();
-    let skipped_oversize_discovery = skipped_oversize_count.clone();
-
-    let mut walk_builder = WalkBuilder::new(&cli.roots[0]);
-    if cli.roots.len() > 1 {
-        for root in &cli.roots[1..] {
-            walk_builder.add(root);
-        }
+    let mut walk = WalkBuilder::new(&cli.roots[0]);
+    for root in &cli.roots[1..] {
+        walk.add(root);
     }
-
-    // language_from_path is the single source of truth for supported extensions.
-    // A second, case-sensitive glob allowlist used to silently drop uppercase files.
-
     if !cli.exclude.is_empty() {
-        let mut override_builder = OverrideBuilder::new(Path::new("."));
+        let mut overrides = OverrideBuilder::new(".");
         for pattern in &cli.exclude {
-            override_builder.add(&format!("!{}", pattern))?;
+            overrides
+                .add(&format!("!{pattern}"))
+                .with_context(|| format!("invalid exclusion glob {pattern:?}"))?;
         }
-        let overrides = override_builder.build()?;
-        walk_builder.overrides(overrides);
+        let overrides = overrides.build()?;
+        walk.filter_entry(move |entry| {
+            let depth = entry.depth();
+            if depth == 0 {
+                return true;
+            }
+            // Walking multiple roots shares one filter. Depth identifies the root of this entry.
+            let path = entry.path();
+            let root = path.ancestors().nth(depth).expect("walk entry has a root");
+            let relative = path.strip_prefix(root).expect("root is an ancestor");
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            !overrides.matched(relative, is_dir).is_ignore()
+        });
     }
+    let walk = walk
+        .hidden(false)
+        .ignore(cli.gitignore)
+        .git_ignore(cli.gitignore)
+        .git_exclude(cli.gitignore)
+        .git_global(cli.gitignore)
+        .follow_links(false)
+        .skip_stdout(true)
+        .threads(cli.threads)
+        .build_parallel();
 
     let max_bytes = cli.max_file_mb.map(|mb| mb.saturating_mul(1024 * 1024));
 
@@ -218,85 +230,79 @@ fn main() -> Result<()> {
         });
     });
 
-    // Walk and send files to channel (no mutex contention!)
-    walk_builder
-        .hidden(false)
-        .ignore(cli.gitignore)
-        .git_ignore(cli.gitignore)
-        .git_exclude(cli.gitignore)
-        .git_global(cli.gitignore)
-        .follow_links(false)
-        .skip_stdout(true)
-        .threads(cli.threads)
-        .build_parallel()
-        .run(|| {
-            let patterns = patterns_for_discovery.clone();
-            let file_tx = file_tx.clone();
-            let file_count = file_count_discovery.clone();
-            let discovery_bar = discovery_bar.clone();
-            let skipped_oversize = skipped_oversize_discovery.clone();
-            let output_scan_path = output_scan_path.clone();
-            let errors = error_count.clone();
-            let cancelled = cancelled.clone();
-            Box::new(move |entry| {
-                if cancelled.load(Ordering::Relaxed) {
-                    return ignore::WalkState::Quit;
-                }
-                if let Ok(entry) = &entry
-                    && let Some(err) = entry.error()
-                {
-                    errors.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("walk error: {err}");
-                }
-                match entry {
-                    Ok(e) if e.file_type().map(|t| t.is_file()).unwrap_or(false) => {
-                        // Never scan the output while it is being written, even if it has a
-                        // supported source extension and lives below a requested root.
-                        if output_scan_path.as_ref().is_some_and(|output| {
-                            e.path().file_name() == output.file_name()
-                                && e.path().canonicalize().is_ok_and(|path| path == *output)
-                        }) {
-                            return ignore::WalkState::Continue;
-                        }
+    let seen_paths = (cli.roots.len() > 1).then(|| Mutex::new(AHashSet::new()));
+    let visit_entry = |entry: Result<DirEntry, ignore::Error>| {
+        if cancelled.load(Ordering::Relaxed) {
+            return WalkState::Quit;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                error_count.fetch_add(1, Ordering::Relaxed);
+                eprintln!("walk error: {err}");
+                return WalkState::Continue;
+            }
+        };
+        if let Some(err) = entry.error() {
+            error_count.fetch_add(1, Ordering::Relaxed);
+            eprintln!("walk error: {err}");
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            return WalkState::Continue;
+        }
 
-                        // Skip files larger than the configured limit (if any)
-                        if let (Some(limit), Ok(meta)) = (max_bytes, e.metadata())
-                            && meta.len() > limit
-                        {
-                            skipped_oversize.fetch_add(1, Ordering::Relaxed);
-                            return ignore::WalkState::Continue;
-                        }
+        let path = entry.path();
+        // Keep the existing output out of the scan, even if a root contains it.
+        if output_scan_path.as_ref().is_some_and(|output| {
+            path.file_name() == output.file_name()
+                && path
+                    .canonicalize()
+                    .is_ok_and(|resolved| resolved == *output)
+        }) {
+            return WalkState::Continue;
+        }
+        if let (Some(limit), Ok(meta)) = (max_bytes, entry.metadata())
+            && meta.len() > limit
+        {
+            skipped_oversize_count.fetch_add(1, Ordering::Relaxed);
+            return WalkState::Continue;
+        }
+        if !scan::language_from_path(path).is_some_and(|lang| patterns.supports_language(lang)) {
+            return WalkState::Continue;
+        }
 
-                        let path = e.path().to_path_buf();
-                        if let Some(lang) = scan::language_from_path(&path)
-                            && patterns.supports_language(lang)
-                        {
-                            // Send to channel instead of pushing to mutex-protected Vec
-                            if file_tx.send(path).is_err() {
-                                return ignore::WalkState::Quit;
-                            }
-                            let count = file_count.fetch_add(1, Ordering::Relaxed) + 1;
-                            // Batch progress updates: only update every 100 files
-                            if let Some(pb) = &discovery_bar
-                                && (count.is_multiple_of(100) || count == 1)
-                            {
-                                let skipped = skipped_oversize.load(Ordering::Relaxed);
-                                pb.set_message(format!(
-                                    "Found {} files to scan (skipped {} oversized)",
-                                    count, skipped
-                                ));
-                            }
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("walk error: {err}");
-                    }
+        if let Some(seen_paths) = &seen_paths {
+            let resolved = match path.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    error_count.fetch_add(1, Ordering::Relaxed);
+                    eprintln!("Error resolving {}: {err}", path.display());
+                    return WalkState::Continue;
                 }
-                ignore::WalkState::Continue
-            })
-        });
+            };
+            if !seen_paths
+                .lock()
+                .expect("discovery paths lock")
+                .insert(resolved)
+            {
+                return WalkState::Continue;
+            }
+        }
+        if file_tx.send(path.to_path_buf()).is_err() {
+            return WalkState::Quit;
+        }
+        let count = file_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(pb) = &discovery_bar
+            && (count.is_multiple_of(100) || count == 1)
+        {
+            let skipped = skipped_oversize_count.load(Ordering::Relaxed);
+            pb.set_message(format!(
+                "Found {count} files to scan (skipped {skipped} oversized)"
+            ));
+        }
+        WalkState::Continue
+    };
+    walk.run(|| Box::new(&visit_entry));
 
     // Discovery complete - close the channel so scanners know to finish
     drop(file_tx);
