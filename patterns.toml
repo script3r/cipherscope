@@ -9356,3 +9356,27 @@ symbol_patterns = [
   "\\bslh_dsa_(?:sign|keygen)_os\\b",
   "\\bslh_dsa\\s*::\\s*(?:sign|verify|keygen)",
 ]
+
+[[library]]
+name = "QCore.js"
+languages = ["JavaScript", "TypeScript"]
+[library.patterns]
+include = [
+  "\\brequire\\s*\\(\\s*['\"]@quantovainc/qcore['\"]\\s*\\)",
+  "^\\s*import\\s+.*\\bfrom\\s+['\"]@quantovainc/qcore['\"]",
+]
+apis = [
+  "\\bcore\\.sign(?:_transfer|_call|PayableCall|Transaction)?\\s*\\(",
+  "\\bcore\\.verifyFinality\\w*\\s*\\(",
+  "\\bgenerateSeed\\s*\\(",
+]
+
+# Algorithm definitions for QCore.js
+[[library.algorithms]]
+name = "ML-DSA-65"
+primitive = "signature"
+nistQuantumSecurityLevel = 3
+symbol_patterns = [
+  "\\bcore\\.sign\\w*\\s*\\(",
+  "\\b@quantovainc/qcore\\b",
+]
