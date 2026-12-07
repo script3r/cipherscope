@@ -9288,3 +9288,71 @@ symbol_patterns = [
 [[library.algorithms.parameter_patterns]]
 name = "iterations"
 pattern = "iterations\\s*:\\s*(\\d+)"
+
+# =========================
+# Rust (post quantum)
+# =========================
+
+[[library]]
+name = "Q-Crypto"
+languages = ["Rust"]
+[library.patterns]
+include = [
+  "^\\s*use\\s+qtv_crypto\\b",
+  "\\bqtv_crypto\\s*::",
+]
+apis = [
+  "\\bqtv_crypto\\s*::\\s*(?:ml_dsa|ml_kem|slh_dsa)\\w*",
+  "\\b(?:ml_dsa|ml_kem|slh_dsa)\\w*\\s*::\\s*[a-z]",
+  "\\b(?:ml_dsa|ml_kem)_(?:sign|keygen|encaps)_os\\b",
+  "\\bslh_dsa_(?:sign|keygen)_os\\b",
+]
+
+# Algorithm definitions for Q-Crypto
+[[library.algorithms]]
+name = "ML-DSA-65"
+primitive = "signature"
+nistQuantumSecurityLevel = 3
+symbol_patterns = [
+  "\\bqtv_crypto::ml_dsa_65\\b",
+  "\\bml_dsa_65\\b",
+]
+
+[[library.algorithms]]
+name = "ML-DSA-87"
+primitive = "signature"
+nistQuantumSecurityLevel = 5
+symbol_patterns = [
+  "\\bqtv_crypto::ml_dsa_87\\b",
+  "\\bml_dsa_87\\b",
+  "\\bml_dsa_(?:sign|keygen)_os\\b",
+]
+
+[[library.algorithms]]
+name = "ML-KEM-768"
+primitive = "keyexchange"
+nistQuantumSecurityLevel = 3
+symbol_patterns = [
+  "\\bqtv_crypto::ml_kem_768\\b",
+  "\\bml_kem_768\\b",
+]
+
+[[library.algorithms]]
+name = "ML-KEM-1024"
+primitive = "keyexchange"
+nistQuantumSecurityLevel = 5
+symbol_patterns = [
+  "\\bqtv_crypto::ml_kem_1024\\b",
+  "\\bml_kem_1024\\b",
+  "\\bml_kem_(?:encaps|keygen)_os\\b",
+]
+
+[[library.algorithms]]
+name = "SLH-DSA-SHAKE-192s"
+primitive = "signature"
+nistQuantumSecurityLevel = 3
+symbol_patterns = [
+  "\\bqtv_crypto::slh_dsa\\b",
+  "\\bslh_dsa_(?:sign|keygen)_os\\b",
+  "\\bslh_dsa\\s*::\\s*(?:sign|verify|keygen)",
+]
